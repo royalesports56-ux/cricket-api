@@ -36,32 +36,64 @@ def cache_ttl(seconds=Config.CACHE_TTL):
         return wrapper
     return decorator
 
-# Cache for start times per match ID
+# Cache for match details per match ID
 @lru_cache(maxsize=128)
 def get_cached_start_time(match_id):
-    """Fetch and cache start time for a single match."""
+    """Fetch and cache start time and actual status for a match."""
     url = f"{Config.CRICBUZZ_URL}/live-cricket-scorecard/{match_id}"
     soup, error = fetch_page(url)
+
     if soup is None:
-        logger.warning(f"Failed to fetch start time for match {match_id}: {error}")
-        return None
-    return extract_start_time_from_match_page(soup)
+        logger.warning(f"Failed to fetch match {match_id}: {error}")
+        return {"start_time": None, "status": None}
+
+    data = extract_match_data(soup)
+
+    return {
+        "start_time": extract_start_time_from_match_page(soup),
+        "status": data.get("state") or data.get("status")
+    }
+
 
 def enrich_matches_with_start_times(matches):
-    """Enrich a list of matches with start times fetched concurrently."""
-    match_ids = [m['id'] for m in matches]
-    start_times = {}
+    """Enrich matches with start times and actual Cricbuzz status."""
+    match_ids = [m["id"] for m in matches]
+    details = {}
+
     with ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_id = {executor.submit(get_cached_start_time, mid): mid for mid in match_ids}
+        future_to_id = {
+            executor.submit(get_cached_start_time, mid): mid
+            for mid in match_ids
+        }
+
         for future in as_completed(future_to_id):
             mid = future_to_id[future]
             try:
-                start_times[mid] = future.result()
+                details[mid] = future.result()
             except Exception as e:
-                logger.error(f"Error fetching start time for match {mid}: {e}")
-                start_times[mid] = None
+                logger.error(f"Error fetching match {mid}: {e}")
+                details[mid] = {"start_time": None, "status": None}
+
     for match in matches:
-        match['start_time'] = start_times.get(match['id'])
+        info = details.get(match["id"], {})
+        match["start_time"] = info.get("start_time")
+
+        raw_status = str(info.get("status") or "").lower()
+
+        if any(word in raw_status for word in [
+            "complete", "won", "draw", "abandon", "no result", "cancel"
+        ]):
+            match["status"] = "Completed"
+        elif any(word in raw_status for word in [
+            "live", "in progress", "innings break", "stumps",
+            "lunch", "tea"
+        ]):
+            match["status"] = "Live"
+        elif any(word in raw_status for word in [
+            "preview", "upcoming", "not started"
+        ]):
+            match["status"] = "Upcoming"
+
     return matches
 
 def create_app():

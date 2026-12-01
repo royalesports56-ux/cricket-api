@@ -1,3 +1,4 @@
+import json
 import re
 import random
 import requests
@@ -162,32 +163,99 @@ def extract_start_time_from_match_page(soup):
 # ----------------------------------------------------------------------
 # Scorecard data extraction (unchanged)
 # ----------------------------------------------------------------------
+def extract_scorecard_json(soup):
+    """Extract structured innings data from Cricbuzz embedded JSON."""
+    html = str(soup)
+    html = html.replace(r'\"', '"')
+
+    marker = '"scoreCard":'
+    position = html.find(marker)
+
+    if position == -1:
+        logger.warning("Cricbuzz scoreCard data not found")
+        return []
+
+    try:
+        data, _ = json.JSONDecoder().raw_decode(
+            html[position + len(marker):]
+        )
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, TypeError):
+        logger.exception("Could not decode Cricbuzz scoreCard JSON")
+        return []
+
+
 def extract_match_data(soup):
-    """Extract detailed match data from scorecard page."""
-    title_elem = soup.find('h1', class_='cb-nav-hdr')
-    title = title_elem.get_text(strip=True) if title_elem else None
-    
-    teams = []
-    if title and ' vs ' in title:
-        parts = title.split(' vs ')
-        teams = [clean_team_name(parts[0]), clean_team_name(parts[1].split(',')[0])]
-    
-    status = extract_status(soup)
-    current_score = extract_current_score(soup)
-    run_rate = extract_run_rate(soup)
+    """Extract detailed match data from Cricbuzz embedded scorecard JSON."""
+    innings_list = extract_scorecard_json(soup)
+
+    html = str(soup).replace(r'\\"', '"').replace(r'\"', '"')
+    header = {}
+
+    marker = '"matchHeader":'
+    position = html.find(marker)
+
+    if position != -1:
+        try:
+            header, _ = json.JSONDecoder().raw_decode(
+                html[position + len(marker):]
+            )
+        except (json.JSONDecodeError, TypeError):
+            logger.exception("Could not decode Cricbuzz match header")
+
+    team1 = header.get("team1", {}).get("name")
+    team2 = header.get("team2", {}).get("name")
+    match_description = header.get("matchDescription")
+
+    teams = [team for team in [team1, team2] if team]
+    title = (
+        f"{team1} vs {team2}, {match_description}"
+        if team1 and team2 and match_description
+        else None
+    )
+
+    status = header.get("status") or header.get("state") or "Match status unavailable"
+
+    latest_innings = None
+    if innings_list:
+        latest_innings = max(
+            innings_list,
+            key=lambda item: (
+                item.get("timeScore") or 0,
+                item.get("inningsId") or 0
+            )
+        )
+
+    current_score = None
+    run_rate = None
+
+    if latest_innings:
+        score = latest_innings.get("scoreDetails", {})
+        batting_team = latest_innings.get("batTeamDetails", {})
+
+        current_score = {
+            "team": batting_team.get("batTeamName"),
+            "runs": score.get("runs"),
+            "wickets": score.get("wickets"),
+            "overs": score.get("overs"),
+            "innings": latest_innings.get("inningsId")
+        }
+        run_rate = score.get("runRate")
+
     batting = extract_batting(soup)
     bowling = extract_bowling(soup)
     start_time = extract_start_time_from_match_page(soup)
-    
+
     return {
-        'title': title,
-        'teams': teams,
-        'status': status,
-        'start_time': start_time,
-        'current_score': current_score,
-        'run_rate': run_rate,
-        'batting': batting,
-        'bowling': bowling
+        "title": title,
+        "teams": teams,
+        "status": status,
+        "state": header.get("state"),
+        "start_time": start_time,
+        "current_score": current_score,
+        "run_rate": run_rate,
+        "batting": batting,
+        "bowling": bowling
     }
 
 def extract_status(soup):
@@ -233,90 +301,52 @@ def extract_run_rate(soup):
     return None
 
 def extract_batting(soup):
-    """Extract batting stats from scorecard."""
+    """Extract batsmen from the latest innings."""
+    innings_list = extract_scorecard_json(soup)
+    if not innings_list:
+        return []
+
+    latest = max(innings_list, key=lambda x: x.get("inningsId", 0))
+    players = latest.get("batTeamDetails", {}).get("batsmenData", {})
+
     batting = []
-    batting_rows = soup.find_all('div', class_='cb-scrd-itms')
-    
-    for row in batting_rows:
-        if row.find(string=re.compile(r'Overs|Maidens|Runs|Wkts|Econ')):
+    for player in players.values():
+        if player.get("balls", 0) == 0 and not player.get("outDesc"):
             continue
-            
-        cells = row.find_all('div', class_=lambda c: c and 'cb-col' in c)
-        if len(cells) < 6:
-            continue
-        
-        name_link = cells[0].find('a')
-        name = name_link.get_text(strip=True) if name_link else cells[0].get_text(strip=True)
-        name = name.replace(' *', '').replace('†', '').strip()
-        
-        try:
-            runs = int(cells[1].get_text(strip=True)) if cells[1].get_text(strip=True).isdigit() else 0
-            balls = int(cells[2].get_text(strip=True)) if cells[2].get_text(strip=True).isdigit() else 0
-            fours = int(cells[3].get_text(strip=True)) if cells[3].get_text(strip=True).isdigit() else 0
-            sixes = int(cells[4].get_text(strip=True)) if cells[4].get_text(strip=True).isdigit() else 0
-            sr_text = cells[5].get_text(strip=True)
-            sr = float(sr_text) if sr_text.replace('.', '').isdigit() else 0.0
-            
-            if runs > 0 or balls > 0:
-                batting.append({
-                    'name': name,
-                    'runs': runs,
-                    'balls': balls,
-                    'fours': fours,
-                    'sixes': sixes,
-                    'sr': sr
-                })
-        except (ValueError, IndexError):
-            continue
-    
-    # Remove duplicates
-    unique = []
-    seen = set()
-    for b in batting:
-        if b['name'] not in seen:
-            seen.add(b['name'])
-            unique.append(b)
-    
-    return unique
+
+        batting.append({
+            "name": player.get("batName"),
+            "runs": player.get("runs", 0),
+            "balls": player.get("balls", 0),
+            "fours": player.get("fours", 0),
+            "sixes": player.get("sixes", 0),
+            "sr": player.get("strikeRate", 0),
+            "dismissal": player.get("outDesc", "")
+        })
+
+    return batting
+
 
 def extract_bowling(soup):
-    """Extract bowling stats from scorecard."""
+    """Extract bowlers from the latest innings."""
+    innings_list = extract_scorecard_json(soup)
+    if not innings_list:
+        return []
+
+    latest = max(innings_list, key=lambda x: x.get("inningsId", 0))
+    players = latest.get("bowlTeamDetails", {}).get("bowlersData", {})
+
     bowling = []
-    all_rows = soup.find_all('div', class_='cb-scrd-itms')
-    
-    for row in all_rows:
-        cells = row.find_all('div', class_=lambda c: c and 'cb-col' in c)
-        if len(cells) < 6:
-            continue
-        
-        name_link = cells[0].find('a', href=lambda h: h and '/profiles/' in h)
-        if not name_link:
-            continue
-            
-        name = name_link.get_text(strip=True)
-        
-        try:
-            overs_text = cells[1].get_text(strip=True)
-            if not overs_text.replace('.', '').isdigit():
-                continue
-                
-            overs = float(overs_text)
-            maidens = int(cells[2].get_text(strip=True)) if cells[2].get_text(strip=True).isdigit() else 0
-            runs = int(cells[3].get_text(strip=True)) if cells[3].get_text(strip=True).isdigit() else 0
-            wickets = int(cells[4].get_text(strip=True)) if cells[4].get_text(strip=True).isdigit() else 0
-            econ_text = cells[5].get_text(strip=True)
-            econ = float(econ_text) if econ_text.replace('.', '').isdigit() else 0.0
-            
-            if overs > 0 or wickets > 0:
-                bowling.append({
-                    'name': name,
-                    'overs': overs,
-                    'maidens': maidens,
-                    'runs': runs,
-                    'wickets': wickets,
-                    'econ': econ
-                })
-        except (ValueError, IndexError):
-            continue
-    
+    for player in players.values():
+        bowling.append({
+            "name": player.get("bowlName"),
+            "overs": player.get("overs", 0),
+            "maidens": player.get("maidens", 0),
+            "runs": player.get("runs", 0),
+            "wickets": player.get("wickets", 0),
+            "no_balls": player.get("no_balls", 0),
+            "wides": player.get("wides", 0),
+            "econ": player.get("economy", 0)
+        })
+
     return bowling
