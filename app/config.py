@@ -10,6 +10,7 @@ class Config:
     CORS_ORIGINS = [
         "https://blac-cricket-api.vercel.app",
         "https://royalesports56-ux.github.io",
+        "https://automatic-disco-xrrrqvq59g5gc6w9q-8000.app.github.dev",
         "http://localhost:3000",
         "http://localhost:5000"
     ]
