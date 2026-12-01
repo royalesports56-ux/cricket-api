@@ -12,7 +12,8 @@ from .scraper import (
     fetch_page,
     extract_live_matches,
     extract_start_time_from_match_page,
-    extract_match_data
+    extract_match_data,
+    fetch_match_commentary
 )
 
 # Setup logging
@@ -186,6 +187,24 @@ def create_app():
             'bowling': data.get('bowling', [])
         }
         return success_response(response_data)
+
+    @app.route('/matches/<int:match_id>/commentary', methods=['GET'])
+    @cache_ttl(5)
+    def match_commentary(match_id):
+        result = fetch_match_commentary(match_id)
+
+        if not result.get("success"):
+            return error_response(
+                503,
+                "COMMENTARY_UNAVAILABLE",
+                "Commentary is temporarily unavailable"
+            )
+
+        return success_response({
+            "match_id": match_id,
+            "commentary": result.get("commentary", []),
+            "miniscore": result.get("miniscore")
+        })
 
     @app.route('/matches/<int:match_id>/score', methods=['GET'])
     @cache_ttl(5)

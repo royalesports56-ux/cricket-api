@@ -350,3 +350,93 @@ def extract_bowling(soup):
         })
 
     return bowling
+
+
+def fetch_match_commentary(match_id):
+    """Fetch ball-by-ball commentary and miniscore from Cricbuzz."""
+    url = f"https://www.cricbuzz.com/api/mcenter/comm/{match_id}"
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json"
+    }
+
+    try:
+        response = requests.get(
+            url, headers=headers, timeout=Config.REQUEST_TIMEOUT
+        )
+        response.raise_for_status()
+        payload = response.json()
+
+        commentary = []
+
+        for item in payload.get("matchCommentary", {}).values():
+            comm_type = item.get("commType")
+            ball_metric = item.get("ballMetric")
+
+            if comm_type == "over-separator":
+                commentary.append({
+                    "type": "over-summary",
+                    "over": (item.get("overSeparator") or {}).get("overNumber"),
+                    "text": item.get("commText", "")
+                })
+                continue
+
+            if comm_type != "commentary":
+                continue
+
+            raw_text = item.get("commText") or ""
+            clean_text = BeautifulSoup(
+                raw_text, "html.parser"
+            ).get_text(" ", strip=True)
+
+            if ball_metric is not None:
+                event = item.get("event") or []
+                result = "?"
+
+                if "wicket" in event:
+                    result = "W"
+                elif "six" in event:
+                    result = "6"
+                elif "four" in event:
+                    result = "4"
+                elif re.search(r"\bno run\b", clean_text, re.I):
+                    result = "0"
+                else:
+                    run_match = re.search(
+                        r",\s*(\d+)\s+runs?\b", clean_text, re.I
+                    )
+                    if run_match:
+                        result = run_match.group(1)
+
+                commentary.append({
+                    "type": "ball",
+                    "ball": str(ball_metric),
+                    "result": result,
+                    "event": event,
+                    "text": clean_text,
+                    "batsman": (item.get("batsmanDetails") or {}).get("playerName"),
+                    "bowler": (item.get("bowlerDetails") or {}).get("playerName"),
+                    "innings_id": item.get("inningsId"),
+                    "timestamp": item.get("timestamp")
+                })
+            else:
+                commentary.append({
+                    "type": "info",
+                    "text": clean_text,
+                    "event": item.get("event") or [],
+                    "timestamp": item.get("timestamp")
+                })
+
+        return {
+            "commentary": commentary,
+            "miniscore": payload.get("miniscore"),
+            "success": True
+        }
+
+    except Exception as e:
+        logger.error(f"Commentary fetch failed for match {match_id}: {e}")
+        return {
+            "commentary": [],
+            "miniscore": None,
+            "success": False
+        }
