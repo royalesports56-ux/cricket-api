@@ -9,6 +9,7 @@ class Config:
     CACHE_TTL = 15
     CORS_ORIGINS = [
         "https://blac-cricket-api.vercel.app",
+        "https://royalesports56-ux.github.io",
         "http://localhost:3000",
         "http://localhost:5000"
     ]
