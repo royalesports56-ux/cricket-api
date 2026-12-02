@@ -216,6 +216,19 @@ def extract_match_data(soup):
 
     status = header.get("status") or header.get("state") or "Match status unavailable"
 
+    innings = []
+    for item in sorted(innings_list, key=lambda entry: entry.get("inningsId") or 0):
+        score = item.get("scoreDetails", {}) or {}
+        batting_team = item.get("batTeamDetails", {}) or {}
+        innings.append({
+            "team": batting_team.get("batTeamName"),
+            "runs": score.get("runs"),
+            "wickets": score.get("wickets"),
+            "overs": score.get("overs"),
+            "run_rate": score.get("runRate"),
+            "innings": item.get("inningsId")
+        })
+
     latest_innings = None
     if innings_list:
         latest_innings = max(
@@ -253,6 +266,7 @@ def extract_match_data(soup):
         "state": header.get("state"),
         "start_time": start_time,
         "current_score": current_score,
+        "innings": innings,
         "run_rate": run_rate,
         "batting": batting,
         "bowling": bowling
@@ -353,7 +367,7 @@ def extract_bowling(soup):
 
 
 def fetch_match_commentary(match_id):
-    """Fetch ball-by-ball commentary and miniscore from Cricbuzz."""
+    """Fetch commentary with normalized delivery events and unique IDs."""
     url = f"https://www.cricbuzz.com/api/mcenter/comm/{match_id}"
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -389,43 +403,81 @@ def fetch_match_commentary(match_id):
                 raw_text, "html.parser"
             ).get_text(" ", strip=True)
 
-            if ball_metric is not None:
-                event = item.get("event") or []
-                result = "?"
-
-                if "wicket" in event:
-                    result = "W"
-                elif "six" in event:
-                    result = "6"
-                elif "four" in event:
-                    result = "4"
-                elif re.search(r"\bno run\b", clean_text, re.I):
-                    result = "0"
-                else:
-                    run_match = re.search(
-                        r",\s*(\d+)\s+runs?\b", clean_text, re.I
-                    )
-                    if run_match:
-                        result = run_match.group(1)
-
-                commentary.append({
-                    "type": "ball",
-                    "ball": str(ball_metric),
-                    "result": result,
-                    "event": event,
-                    "text": clean_text,
-                    "batsman": (item.get("batsmanDetails") or {}).get("playerName"),
-                    "bowler": (item.get("bowlerDetails") or {}).get("playerName"),
-                    "innings_id": item.get("inningsId"),
-                    "timestamp": item.get("timestamp")
-                })
-            else:
+            if ball_metric is None:
                 commentary.append({
                     "type": "info",
                     "text": clean_text,
                     "event": item.get("event") or [],
                     "timestamp": item.get("timestamp")
                 })
+                continue
+
+            event = item.get("event") or []
+            event_names = [str(value).lower() for value in event]
+            text_lower = clean_text.lower()
+
+            is_wicket = (
+                "wicket" in event_names
+                or bool(re.search(r"\b(wicket|run out|stumped|lbw|caught|bowled)\b", text_lower))
+            )
+            is_wide = bool(re.search(r"\bwide\b", text_lower))
+            is_no_ball = bool(re.search(r"\bno[- ]ball\b", text_lower))
+            is_leg_bye = bool(re.search(r"\bleg[- ]byes?\b", text_lower))
+            is_bye = bool(re.search(r"\bbyes?\b", text_lower)) and not is_leg_bye
+
+            if is_wicket:
+                result = "W"
+                delivery_type = "wicket"
+            elif is_wide:
+                result = "WD"
+                delivery_type = "wide"
+            elif is_no_ball:
+                result = "NB"
+                delivery_type = "no-ball"
+            elif is_leg_bye:
+                result = "LB"
+                delivery_type = "leg-bye"
+            elif is_bye:
+                result = "B"
+                delivery_type = "bye"
+            elif "six" in event_names or re.search(r"\bsix\b", text_lower):
+                result = "6"
+                delivery_type = "runs"
+            elif "four" in event_names or re.search(r"\bfour\b", text_lower):
+                result = "4"
+                delivery_type = "runs"
+            elif re.search(r"\bno run\b", text_lower):
+                result = "0"
+                delivery_type = "runs"
+            else:
+                run_match = re.search(
+                    r",\s*(\d+)\s+runs?\b", clean_text, re.I
+                )
+                result = run_match.group(1) if run_match else "?"
+                delivery_type = "runs"
+
+            innings_id = item.get("inningsId")
+            timestamp = item.get("timestamp")
+            delivery_id = (
+                f"{innings_id}-{ball_metric}-{timestamp}"
+                if timestamp is not None
+                else f"{innings_id}-{ball_metric}-{clean_text}"
+            )
+
+            commentary.append({
+                "type": "ball",
+                "ball": str(ball_metric),
+                "result": result,
+                "delivery_type": delivery_type,
+                "delivery_id": delivery_id,
+                "is_legal_delivery": not (is_wide or is_no_ball),
+                "event": event,
+                "text": clean_text,
+                "batsman": (item.get("batsmanDetails") or {}).get("playerName"),
+                "bowler": (item.get("bowlerDetails") or {}).get("playerName"),
+                "innings_id": innings_id,
+                "timestamp": timestamp
+            })
 
         return {
             "commentary": commentary,

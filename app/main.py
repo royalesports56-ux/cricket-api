@@ -182,6 +182,7 @@ def create_app():
             'status': data['status'],
             'start_time': data.get('start_time'),
             'current_score': data.get('current_score'),
+            'innings': data.get('innings', []),
             'run_rate': data.get('run_rate'),
             'batting': data.get('batting', []),
             'bowling': data.get('bowling', [])
