@@ -203,11 +203,24 @@ def extract_match_data(soup):
         except (json.JSONDecodeError, TypeError):
             logger.exception("Could not decode Cricbuzz match header")
 
-    team1 = header.get("team1", {}).get("name")
-    team2 = header.get("team2", {}).get("name")
+    team1_data = header.get("team1") or {}
+    team2_data = header.get("team2") or {}
+
+    team1 = team1_data.get("name")
+    team2 = team2_data.get("name")
     match_description = header.get("matchDescription")
 
-    teams = [team for team in [team1, team2] if team]
+    team_details = [
+        {
+            "id": team.get("id"),
+            "name": team.get("name"),
+            "short_name": team.get("shortName"),
+            "logo": None
+        }
+        for team in [team1_data, team2_data]
+        if team.get("name")
+    ]
+    teams = [team["name"] for team in team_details]
     title = (
         f"{team1} vs {team2}, {match_description}"
         if team1 and team2 and match_description
@@ -262,6 +275,7 @@ def extract_match_data(soup):
     return {
         "title": title,
         "teams": teams,
+        "team_details": team_details,
         "status": status,
         "state": header.get("state"),
         "start_time": start_time,
@@ -362,6 +376,7 @@ def extract_bowling(soup):
             "wides": player.get("wides", 0),
             "econ": player.get("economy", 0)
         })
+
 
     return bowling
 

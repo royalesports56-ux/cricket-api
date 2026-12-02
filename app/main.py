@@ -46,13 +46,15 @@ def get_cached_start_time(match_id):
 
     if soup is None:
         logger.warning(f"Failed to fetch match {match_id}: {error}")
-        return {"start_time": None, "status": None}
+        return {"start_time": None, "status": None, "teams": [], "team_details": []}
 
     data = extract_match_data(soup)
 
     return {
         "start_time": extract_start_time_from_match_page(soup),
-        "status": data.get("state") or data.get("status")
+        "status": data.get("state") or data.get("status"),
+        "teams": data.get("teams", []),
+        "team_details": data.get("team_details", [])
     }
 
 
@@ -73,11 +75,13 @@ def enrich_matches_with_start_times(matches):
                 details[mid] = future.result()
             except Exception as e:
                 logger.error(f"Error fetching match {mid}: {e}")
-                details[mid] = {"start_time": None, "status": None}
+                details[mid] = {"start_time": None, "status": None, "teams": [], "team_details": []}
 
     for match in matches:
         info = details.get(match["id"], {})
         match["start_time"] = info.get("start_time")
+        match["teams"] = info.get("teams") or match.get("teams") or []
+        match["team_details"] = info.get("team_details") or []
 
         raw_status = str(info.get("status") or "").lower()
 
@@ -148,6 +152,7 @@ def create_app():
             clean_matches.append({
                 'id': m['id'],
                 'teams': m.get('teams', []),
+                'team_details': m.get('team_details', []),
                 'title': m['title'],
                 'status': m['status'],
                 'start_time': m.get('start_time')
@@ -179,6 +184,7 @@ def create_app():
             'match_id': match_id,
             'title': data['title'],
             'teams': data.get('teams', []),
+            'team_details': data.get('team_details', []),
             'status': data['status'],
             'start_time': data.get('start_time'),
             'current_score': data.get('current_score'),
