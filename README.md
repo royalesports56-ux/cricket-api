@@ -6,7 +6,7 @@ Returns clean JSON for live matches, scorecards, and player statistics – compa
 ## Features
 
 - **Live matches** – list of all currently live/upcoming/completed matches.
-- **Match score** – detailed scorecard for a given match ID.
+- **Match score** – detailed scorecard with batting and bowling data for each available innings.
 - **Lightning fast** – in‑memory caching reduces load on Cricbuzz.
 - **No environment variables** – everything is hardcoded; deploy anywhere.
 - **Professional error handling** – graceful degradation with meaningful error messages.

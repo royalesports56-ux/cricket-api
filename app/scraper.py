@@ -3,10 +3,31 @@ import re
 import random
 import requests
 import logging
+import html as html_unescape
+import math
 from bs4 import BeautifulSoup
 from .config import Config
 
 logger = logging.getLogger(__name__)
+
+
+def _as_mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _mapping_values(value):
+    if not isinstance(value, dict):
+        return []
+    return [entry for entry in value.values() if isinstance(entry, dict)]
+
+
+def _numeric_sort_value(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return 0
+
 
 def get_random_agent():
     return random.choice(Config.USER_AGENTS)
@@ -165,7 +186,7 @@ def extract_start_time_from_match_page(soup):
 # ----------------------------------------------------------------------
 def extract_scorecard_json(soup):
     """Extract structured innings data from Cricbuzz embedded JSON."""
-    html = str(soup)
+    html = html_unescape.unescape(str(soup))
     html = html.replace(r'\"', '"')
 
     marker = '"scoreCard":'
@@ -177,9 +198,11 @@ def extract_scorecard_json(soup):
 
     try:
         data, _ = json.JSONDecoder().raw_decode(
-            html[position + len(marker):]
+            html[position + len(marker):].lstrip()
         )
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        return [entry for entry in data if isinstance(entry, dict)]
     except (json.JSONDecodeError, TypeError):
         logger.exception("Could not decode Cricbuzz scoreCard JSON")
         return []
@@ -188,8 +211,11 @@ def extract_scorecard_json(soup):
 def extract_match_data(soup):
     """Extract detailed match data from Cricbuzz embedded scorecard JSON."""
     innings_list = extract_scorecard_json(soup)
+    if not isinstance(innings_list, list):
+        innings_list = []
+    innings_list = [item for item in innings_list if isinstance(item, dict)]
 
-    html = str(soup).replace(r'\\"', '"').replace(r'\"', '"')
+    html = html_unescape.unescape(str(soup)).replace(r'\\"', '"').replace(r'\"', '"')
     header = {}
 
     marker = '"matchHeader":'
@@ -198,13 +224,14 @@ def extract_match_data(soup):
     if position != -1:
         try:
             header, _ = json.JSONDecoder().raw_decode(
-                html[position + len(marker):]
+                html[position + len(marker):].lstrip()
             )
         except (json.JSONDecodeError, TypeError):
             logger.exception("Could not decode Cricbuzz match header")
+    header = _as_mapping(header)
 
-    team1_data = header.get("team1") or {}
-    team2_data = header.get("team2") or {}
+    team1_data = _as_mapping(header.get("team1"))
+    team2_data = _as_mapping(header.get("team2"))
 
     team1 = team1_data.get("name")
     team2 = team2_data.get("name")
@@ -230,9 +257,12 @@ def extract_match_data(soup):
     status = header.get("status") or header.get("state") or "Match status unavailable"
 
     innings = []
-    for item in sorted(innings_list, key=lambda entry: entry.get("inningsId") or 0):
-        score = item.get("scoreDetails", {}) or {}
-        batting_team = item.get("batTeamDetails", {}) or {}
+    for item in sorted(
+        innings_list,
+        key=lambda entry: _numeric_sort_value(entry.get("inningsId"))
+    ):
+        score = _as_mapping(item.get("scoreDetails"))
+        batting_team = _as_mapping(item.get("batTeamDetails"))
         innings.append({
             "team": batting_team.get("batTeamName"),
             "runs": score.get("runs"),
@@ -247,8 +277,8 @@ def extract_match_data(soup):
         latest_innings = max(
             innings_list,
             key=lambda item: (
-                item.get("timeScore") or 0,
-                item.get("inningsId") or 0
+                _numeric_sort_value(item.get("timeScore")),
+                _numeric_sort_value(item.get("inningsId"))
             )
         )
 
@@ -256,8 +286,8 @@ def extract_match_data(soup):
     run_rate = None
 
     if latest_innings:
-        score = latest_innings.get("scoreDetails", {})
-        batting_team = latest_innings.get("batTeamDetails", {})
+        score = _as_mapping(latest_innings.get("scoreDetails"))
+        batting_team = _as_mapping(latest_innings.get("batTeamDetails"))
 
         current_score = {
             "team": batting_team.get("batTeamName"),
@@ -268,8 +298,15 @@ def extract_match_data(soup):
         }
         run_rate = score.get("runRate")
 
-    batting = extract_batting(soup)
-    bowling = extract_bowling(soup)
+    batting = extract_batting(soup, latest_innings)
+    bowling = extract_bowling(soup, latest_innings)
+    innings_scorecards = [
+        extract_innings_scorecard(item)
+        for item in sorted(
+            innings_list,
+            key=lambda entry: _numeric_sort_value(entry.get("inningsId"))
+        )
+    ]
     start_time = extract_start_time_from_match_page(soup)
 
     return {
@@ -281,6 +318,7 @@ def extract_match_data(soup):
         "start_time": start_time,
         "current_score": current_score,
         "innings": innings,
+        "innings_scorecards": innings_scorecards,
         "run_rate": run_rate,
         "batting": batting,
         "bowling": bowling
@@ -328,57 +366,359 @@ def extract_run_rate(soup):
             return float(match.group(1))
     return None
 
-def extract_batting(soup):
-    """Extract batsmen from the latest innings."""
-    innings_list = extract_scorecard_json(soup)
-    if not innings_list:
+def _optional_player_metadata(player, field_names):
+    """Copy player fields that genuinely exist in Cricbuzz data."""
+    metadata = {}
+    for source_name, output_name in field_names:
+        if source_name in player:
+            metadata[output_name] = player[source_name]
+    return metadata
+
+
+def extract_batting_from_innings(innings):
+    """Extract batting data from one innings."""
+    if not isinstance(innings, dict):
         return []
 
-    latest = max(innings_list, key=lambda x: x.get("inningsId", 0))
-    players = latest.get("batTeamDetails", {}).get("batsmenData", {})
-
+    team_details = _as_mapping(innings.get("batTeamDetails"))
+    players = _mapping_values(team_details.get("batsmenData"))
     batting = []
-    for player in players.values():
-        if player.get("balls", 0) == 0 and not player.get("outDesc"):
+    optional_fields = [
+        ("batId", "id"),
+        ("batShortName", "short_name"),
+        ("isCaptain", "is_captain"),
+        ("isKeeper", "is_keeper"),
+        ("isOverseas", "is_overseas"),
+        ("mins", "minutes"),
+        ("dots", "dots"),
+        ("ones", "ones"),
+        ("twos", "twos"),
+        ("threes", "threes"),
+        ("fives", "fives"),
+        ("boundaries", "boundaries"),
+        ("sixers", "sixers"),
+        ("wicketCode", "wicket_code"),
+        ("bowlerId", "bowler_id"),
+        ("fielderId1", "fielder_id_1"),
+        ("fielderId2", "fielder_id_2"),
+        ("fielderId3", "fielder_id_3"),
+        ("inMatchChange", "in_match_change"),
+        ("playingXIChange", "playing_xi_change"),
+    ]
+
+    for player in players:
+        if not player.get("batName"):
+            continue
+        if player.get("balls") == 0 and not player.get("outDesc"):
             continue
 
-        batting.append({
+        batter = {
             "name": player.get("batName"),
-            "runs": player.get("runs", 0),
-            "balls": player.get("balls", 0),
-            "fours": player.get("fours", 0),
-            "sixes": player.get("sixes", 0),
-            "sr": player.get("strikeRate", 0),
+            "runs": player.get("runs"),
+            "balls": player.get("balls"),
+            "fours": player.get("fours"),
+            "sixes": player.get("sixes"),
+            "sr": player.get("strikeRate"),
             "dismissal": player.get("outDesc", "")
-        })
+        }
+        batter.update(_optional_player_metadata(player, optional_fields))
+        batting.append(batter)
 
     return batting
 
 
-def extract_bowling(soup):
-    """Extract bowlers from the latest innings."""
-    innings_list = extract_scorecard_json(soup)
-    if not innings_list:
+def extract_batting(soup, innings=None):
+    """Extract batsmen from the requested innings, or the latest innings."""
+    if innings is None:
+        innings_list = extract_scorecard_json(soup)
+        if not innings_list:
+            return []
+        innings = max(
+            innings_list,
+            key=lambda item: (
+                _numeric_sort_value(item.get("timeScore")),
+                _numeric_sort_value(item.get("inningsId"))
+            )
+        )
+    return extract_batting_from_innings(innings)
+
+
+def extract_bowling_from_innings(innings):
+    """Extract bowling data from one innings."""
+    if not isinstance(innings, dict):
         return []
 
-    latest = max(innings_list, key=lambda x: x.get("inningsId", 0))
-    players = latest.get("bowlTeamDetails", {}).get("bowlersData", {})
-
+    team_details = _as_mapping(innings.get("bowlTeamDetails"))
+    players = _mapping_values(team_details.get("bowlersData"))
     bowling = []
-    for player in players.values():
-        bowling.append({
-            "name": player.get("bowlName"),
-            "overs": player.get("overs", 0),
-            "maidens": player.get("maidens", 0),
-            "runs": player.get("runs", 0),
-            "wickets": player.get("wickets", 0),
-            "no_balls": player.get("no_balls", 0),
-            "wides": player.get("wides", 0),
-            "econ": player.get("economy", 0)
-        })
+    optional_fields = [
+        ("bowlerId", "id"),
+        ("bowlShortName", "short_name"),
+        ("isCaptain", "is_captain"),
+        ("isKeeper", "is_keeper"),
+        ("isOverseas", "is_overseas"),
+        ("dots", "dots"),
+        ("balls", "balls"),
+        ("runsPerBall", "runs_per_ball"),
+        ("inMatchChange", "in_match_change"),
+        ("playingXIChange", "playing_xi_change"),
+    ]
 
+    for player in players:
+        if not player.get("bowlName"):
+            continue
+        bowler = {
+            "name": player.get("bowlName"),
+            "overs": player.get("overs"),
+            "maidens": player.get("maidens"),
+            "runs": player.get("runs"),
+            "wickets": player.get("wickets"),
+            "no_balls": player.get("no_balls"),
+            "wides": player.get("wides"),
+            "econ": player.get("economy")
+        }
+        bowler.update(_optional_player_metadata(player, optional_fields))
+        bowling.append(bowler)
 
     return bowling
+
+
+def extract_bowling(soup, innings=None):
+    """Extract bowlers from the requested innings, or the latest innings."""
+    if innings is None:
+        innings_list = extract_scorecard_json(soup)
+        if not innings_list:
+            return []
+        innings = max(
+            innings_list,
+            key=lambda item: (
+                _numeric_sort_value(item.get("timeScore")),
+                _numeric_sort_value(item.get("inningsId"))
+            )
+        )
+    return extract_bowling_from_innings(innings)
+
+
+def extract_yet_to_bat(innings, active_batter_ids=None):
+    """Infer yet-to-bat players only when active batter IDs are known.
+
+    Cricbuzz batting rows can include an active non-striker with zero balls,
+    so zero-ball statistics alone are not sufficient evidence. Callers must
+    also know the batting rows cover the roster; this scraper does not have
+    verified active-batter IDs and therefore does not infer a list.
+    """
+    if not isinstance(innings, dict) or active_batter_ids is None:
+        return []
+
+    team_details = _as_mapping(innings.get("batTeamDetails"))
+    players = _mapping_values(team_details.get("batsmenData"))
+    optional_fields = [
+        ("batId", "id"),
+        ("batShortName", "short_name"),
+        ("isCaptain", "is_captain"),
+        ("isKeeper", "is_keeper"),
+        ("isOverseas", "is_overseas"),
+        ("inMatchChange", "in_match_change"),
+        ("playingXIChange", "playing_xi_change"),
+    ]
+    yet_to_bat = []
+    if not isinstance(active_batter_ids, (list, tuple, set, frozenset)):
+        return []
+
+    active_ids = {
+        player_id
+        for player_id in active_batter_ids
+        if isinstance(player_id, (int, str)) and not isinstance(player_id, bool)
+    }
+    for player in players:
+        player_id = player.get("batId")
+        if (
+            not player.get("batName")
+            or player_id is None
+            or (
+                isinstance(player_id, (int, str))
+                and player_id in active_ids
+            )
+            or not isinstance(player_id, (int, str))
+            or "balls" not in player
+            or "runs" not in player
+            or "outDesc" not in player
+        ):
+            continue
+        if (
+            player.get("balls") != 0
+            or player.get("runs") != 0
+            or player.get("outDesc") not in ("", None)
+            or player.get("wicketCode") not in ("", None)
+        ):
+            continue
+        entry = {"name": player.get("batName")}
+        entry.update(_optional_player_metadata(player, optional_fields))
+        yet_to_bat.append(entry)
+    return yet_to_bat
+
+
+def _normalized_extras(extras):
+    if not isinstance(extras, dict):
+        return None
+    field_names = [
+        ("byes", "byes"),
+        ("legByes", "leg_byes"),
+        ("noBalls", "no_balls"),
+        ("penalty", "penalty"),
+        ("total", "total"),
+        ("wides", "wides"),
+    ]
+    result = {
+        output_name: extras[source_name]
+        for source_name, output_name in field_names
+        if source_name in extras
+    }
+    return result or None
+
+
+def _normalized_wickets(wickets_data):
+    if not isinstance(wickets_data, dict):
+        return None
+    wickets = []
+    for wicket in wickets_data.values():
+        if not isinstance(wicket, dict):
+            continue
+        item = {}
+        for source_name, output_name in [
+            ("batId", "batsman_id"),
+            ("batName", "batsman"),
+            ("wktOver", "over"),
+            ("wktRuns", "runs"),
+            ("ballNbr", "ball_number"),
+            ("wktNbr", "wicket_number"),
+        ]:
+            if source_name in wicket:
+                item[output_name] = wicket[source_name]
+        if item:
+            wickets.append(item)
+    return wickets or None
+
+
+def _normalized_powerplays(pp_data):
+    if not isinstance(pp_data, dict):
+        return None
+    powerplays = []
+    for powerplay in pp_data.values():
+        if not isinstance(powerplay, dict):
+            continue
+        item = {}
+        for source_name, output_name in [
+            ("ppId", "id"),
+            ("ppOversFrom", "overs_from"),
+            ("ppOversTo", "overs_to"),
+            ("ppType", "type"),
+            ("runsScored", "runs"),
+        ]:
+            if source_name in powerplay:
+                item[output_name] = powerplay[source_name]
+        if item:
+            powerplays.append(item)
+    return powerplays or None
+
+
+def _normalized_partnerships(partnerships_data):
+    if not isinstance(partnerships_data, dict):
+        return None
+    partnerships = []
+    for partnership in partnerships_data.values():
+        if not isinstance(partnership, dict):
+            continue
+        if partnership:
+            partnerships.append(dict(partnership))
+    return partnerships or None
+
+
+def extract_innings_scorecard(innings):
+    """Build a complete normalized scorecard for one innings."""
+    if not isinstance(innings, dict):
+        return {}
+
+    score = _as_mapping(innings.get("scoreDetails"))
+    batting_team = _as_mapping(innings.get("batTeamDetails"))
+    bowling_team = _as_mapping(innings.get("bowlTeamDetails"))
+    innings_id = innings.get("inningsId")
+
+    score_summary = {
+        "runs": score.get("runs"),
+        "wickets": score.get("wickets"),
+        "overs": score.get("overs"),
+        "run_rate": score.get("runRate"),
+    }
+
+    result = {
+        "innings": innings_id,
+        "team": batting_team.get("batTeamName"),
+        "team_id": batting_team.get("batTeamId"),
+        "team_short_name": batting_team.get("batTeamShortName"),
+        "score": score_summary,
+        "runs": score.get("runs"),
+        "wickets": score.get("wickets"),
+        "overs": score.get("overs"),
+        "run_rate": score.get("runRate"),
+        "batting": extract_batting_from_innings(innings),
+        "bowling": extract_bowling_from_innings(innings),
+        "score_details": dict(score),
+    }
+
+    if "timeScore" in innings:
+        result["time_score"] = innings["timeScore"]
+
+    result["batting_team"] = {
+        key: value
+        for key, value in {
+            "id": batting_team.get("batTeamId"),
+            "name": batting_team.get("batTeamName"),
+            "short_name": batting_team.get("batTeamShortName"),
+        }.items()
+        if value is not None
+    }
+    result["bowling_team"] = {
+        key: value
+        for key, value in {
+            "id": bowling_team.get("bowlTeamId"),
+            "name": bowling_team.get("bowlTeamName"),
+            "short_name": bowling_team.get("bowlTeamShortName"),
+        }.items()
+        if value is not None
+    }
+
+    extras = _normalized_extras(innings.get("extrasData"))
+    if extras is not None:
+        result["extras"] = extras
+
+    fall_of_wickets = _normalized_wickets(innings.get("wicketsData"))
+    if fall_of_wickets is not None:
+        result["fall_of_wickets"] = fall_of_wickets
+
+    powerplays = _normalized_powerplays(innings.get("ppData"))
+    if powerplays is not None:
+        result["powerplays"] = powerplays
+
+    partnerships = _normalized_partnerships(innings.get("partnershipsData"))
+    if partnerships is not None:
+        result["partnerships"] = partnerships
+
+    yet_to_bat = extract_yet_to_bat(innings)
+    if yet_to_bat:
+        result["yet_to_bat"] = yet_to_bat
+
+    declaration_fields = [
+        ("declared", "declared"),
+        ("followOn", "follow_on"),
+        ("isDeclared", "is_declared"),
+        ("isFollowOn", "is_follow_on"),
+    ]
+    for source_name, output_name in declaration_fields:
+        if source_name in score:
+            result[output_name] = score[source_name]
+
+    return result
 
 
 def fetch_match_commentary(match_id):
@@ -395,45 +735,77 @@ def fetch_match_commentary(match_id):
         )
         response.raise_for_status()
         payload = response.json()
+        if not isinstance(payload, dict):
+            logger.error(f"Invalid commentary payload for match {match_id}")
+            return {
+                "commentary": [],
+                "miniscore": None,
+                "success": False
+            }
 
         commentary = []
 
-        for item in payload.get("matchCommentary", {}).values():
+        match_commentary = payload.get("matchCommentary")
+        if not isinstance(match_commentary, dict):
+            match_commentary = {}
+
+        for item in match_commentary.values():
+            if not isinstance(item, dict):
+                continue
+
             comm_type = item.get("commType")
             ball_metric = item.get("ballMetric")
 
             if comm_type == "over-separator":
+                over_separator = _as_mapping(item.get("overSeparator"))
                 commentary.append({
                     "type": "over-summary",
-                    "over": (item.get("overSeparator") or {}).get("overNumber"),
+                    "over": over_separator.get("overNumber"),
                     "text": item.get("commText", "")
+                    if isinstance(item.get("commText"), str)
+                    else ""
                 })
                 continue
 
             if comm_type != "commentary":
                 continue
 
-            raw_text = item.get("commText") or ""
+            raw_text = item.get("commText")
+            if not isinstance(raw_text, str):
+                raw_text = ""
             clean_text = BeautifulSoup(
                 raw_text, "html.parser"
             ).get_text(" ", strip=True)
 
             if ball_metric is None:
+                event = item.get("event")
                 commentary.append({
                     "type": "info",
                     "text": clean_text,
-                    "event": item.get("event") or [],
+                    "event": event if isinstance(event, (list, str)) else [],
                     "timestamp": item.get("timestamp")
                 })
                 continue
 
-            event = item.get("event") or []
-            event_names = [str(value).lower() for value in event]
+            raw_event = item.get("event")
+            event = raw_event if isinstance(raw_event, (list, str)) else []
+            if isinstance(event, str):
+                event_names = [
+                    value.strip().lower()
+                    for value in re.split(r"[,\s]+", event)
+                    if value.strip()
+                ]
+            else:
+                event_names = [
+                    str(value).strip().lower()
+                    for value in event
+                    if str(value).strip()
+                ]
             text_lower = clean_text.lower()
 
             is_wicket = (
                 "wicket" in event_names
-                or bool(re.search(r"\b(wicket|run out|stumped|lbw|caught|bowled)\b", text_lower))
+                or "wicket_fall" in event_names
             )
             is_wide = bool(re.search(r"\bwide\b", text_lower))
             is_no_ball = bool(re.search(r"\bno[- ]ball\b", text_lower))
@@ -466,7 +838,7 @@ def fetch_match_commentary(match_id):
                 delivery_type = "runs"
             else:
                 run_match = re.search(
-                    r",\s*(\d+)\s+runs?\b", clean_text, re.I
+                    r"(?:,\s*)?(\d+)\s+runs?\b", clean_text, re.I
                 )
                 result = run_match.group(1) if run_match else "?"
                 delivery_type = "runs"
@@ -488,8 +860,8 @@ def fetch_match_commentary(match_id):
                 "is_legal_delivery": not (is_wide or is_no_ball),
                 "event": event,
                 "text": clean_text,
-                "batsman": (item.get("batsmanDetails") or {}).get("playerName"),
-                "bowler": (item.get("bowlerDetails") or {}).get("playerName"),
+                "batsman": _as_mapping(item.get("batsmanDetails")).get("playerName"),
+                "bowler": _as_mapping(item.get("bowlerDetails")).get("playerName"),
                 "innings_id": innings_id,
                 "timestamp": timestamp
             })
