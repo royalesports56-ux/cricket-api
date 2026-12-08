@@ -5,11 +5,33 @@ from bs4 import BeautifulSoup
 
 from app.main import create_app
 from app.scraper import (
+    extract_live_matches,
     extract_match_data,
     extract_innings_scorecard,
     extract_yet_to_bat,
     fetch_match_commentary,
 )
+
+
+class LiveMatchStatusParsingTests(unittest.TestCase):
+    def test_title_words_do_not_invent_live_status(self):
+        soup = BeautifulSoup(
+            '<a href="/live-cricket-scores/123/team-tea-vs-live">'
+            'Tea Warriors vs Team Live</a>',
+            "lxml",
+        )
+        matches = extract_live_matches(soup)
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["status"], "Unknown")
+
+    def test_explicit_live_status_badge_is_used(self):
+        soup = BeautifulSoup(
+            '<div><a href="/live-cricket-scores/123/team-a-vs-team-b">'
+            'Team A vs Team B</a><span class="cb-text-live">Live</span></div>',
+            "lxml",
+        )
+        matches = extract_live_matches(soup)
+        self.assertEqual(matches[0]["status"], "Live")
 
 
 class CommentaryClassificationTests(unittest.TestCase):
@@ -548,8 +570,18 @@ class LiveApiCompletenessTests(unittest.TestCase):
             "batting": [],
             "bowling": [],
         }
-        with patch("app.main.fetch_page", return_value=(object(), None)), patch(
-            "app.main.extract_match_data",
+        stored_match = {
+            "match_id": 123,
+            "title": response_data["title"],
+            "status": response_data["status"],
+            "start_time": response_data["start_time"],
+            "match_data": response_data,
+        }
+        with patch(
+            "app.main.database.get_match",
+            return_value=stored_match,
+        ), patch(
+            "app.main.database.get_latest_snapshot",
             return_value=response_data,
         ):
             with app.test_client() as client:

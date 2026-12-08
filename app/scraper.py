@@ -92,14 +92,31 @@ def extract_live_matches(soup):
         # Clean up whitespace
         title = re.sub(r'\s+', ' ', title).strip()
         
-        # Determine status
-        lower_title = title.lower()
-        if 'live' in lower_title:
-            status = "Live"
-        elif any(word in lower_title for word in ['won', 'complete', 'stumps', 'drawn', 'rain']):
-            status = "Completed"
-        else:
-            status = "Upcoming"
+        # Match state is collected from explicit status badges, never team/title text.
+        status = "Unknown"
+        ancestor = a
+        for _ in range(5):
+            ancestor = ancestor.find_parent()
+            if ancestor is None:
+                break
+            badges = ancestor.find_all(
+                ["span", "div"],
+                class_=re.compile(
+                    r"\bcb-text-(?:live|complete|preview)\b"
+                )
+            )
+            if not badges:
+                continue
+            badge_classes = " ".join(
+                " ".join(badge.get("class", [])) for badge in badges
+            )
+            if "cb-text-live" in badge_classes:
+                status = "Live"
+            elif "cb-text-complete" in badge_classes:
+                status = "Completed"
+            elif "cb-text-preview" in badge_classes:
+                status = "Upcoming"
+            break
         
         # Extract teams - IMPROVED
         teams = []

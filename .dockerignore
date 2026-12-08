@@ -8,3 +8,7 @@ env
 .pytest_cache
 .coverage
 *.log
+.env.*
+!.env.example
+.venv
+.venv*
