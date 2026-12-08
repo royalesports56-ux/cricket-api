@@ -10,4 +10,4 @@ COPY . .
 ENV PORT=8000
 EXPOSE $PORT
 
-CMD gunicorn --bind 0.0.0.0:$PORT wsgi:app
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT:-8000} wsgi:app"]

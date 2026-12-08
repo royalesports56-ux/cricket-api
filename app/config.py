@@ -10,7 +10,6 @@ class Config:
     CORS_ORIGINS = [
         "https://blac-cricket-api.vercel.app",
         "https://royalesports56-ux.github.io",
-        "https://automatic-disco-xrrrqvq59g5gc6w9q-8000.app.github.dev",
         "http://localhost:3000",
         "http://localhost:5000"
     ]
@@ -22,4 +21,4 @@ class Config:
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7; rv:109.0) Gecko/20100101 Firefox/121.0"
     ]
     HOST = "0.0.0.0"
-    PORT = int(os.environ.get("PORT", 5000))
+    PORT = int(os.environ.get("PORT", 8000))

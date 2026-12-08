@@ -1,120 +1,117 @@
-# Cricket API
+# Wicketly Cricket API
 
-A production‑ready API that scrapes live cricket data from Cricbuzz.  
-Returns clean JSON for live matches, scorecards, and player statistics – compatible with Telegram bots and other applications.
+Flask API for cricket match data collected centrally from Cricbuzz and shared
+through PostgreSQL. API requests read stored data; only the separate collector
+process contacts Cricbuzz.
 
-## Features
+## Architecture
 
-- **Live matches** – list of all currently live/upcoming/completed matches.
-- **Match score** – detailed scorecard with batting and bowling data for each available innings.
-- **Lightning fast** – in‑memory caching reduces load on Cricbuzz.
-- **No environment variables** – everything is hardcoded; deploy anywhere.
-- **Professional error handling** – graceful degradation with meaningful error messages.
-- **CORS enabled** – can be called from any frontend.
+- The API serves match lists, live scorecards, commentary, and legacy score
+  formats from PostgreSQL.
+- A single collector process periodically fetches Cricbuzz data and writes
+  match metadata, live snapshots, scorecards, commentary deliveries, and
+  collector status to PostgreSQL.
+- A PostgreSQL advisory lock prevents multiple collector processes from
+  collecting the same data at once.
+- Match records are retained as history. The current match listing is stored
+  separately so old matches do not appear in `/live-matches`.
 
-## Endpoints
+Live matches refresh on each collector cycle (`COLLECTOR_INTERVAL`, default 20
+seconds; minimum 10). Upcoming metadata refreshes less frequently
+(`UPCOMING_REFRESH_INTERVAL`, default 3600 seconds), and unclassified matches
+are checked every `UNKNOWN_REFRESH_INTERVAL` (default 60 seconds). Completed
+scorecards are archived once successfully. `COLLECTOR_WORKERS` controls
+concurrent collection (default 3; maximum 5). Free hosting and database plans
+may sleep, impose limits, or change pricing; continuous availability and
+real-time updates are not guaranteed.
+
+The central collector also performs bounded retention cleanup once per
+`CLEANUP_INTERVAL` (default 3600 seconds; minimum 3600), using batches of
+`CLEANUP_BATCH_SIZE` rows (default and maximum 1000). It expires live/miniscore
+snapshots older than seven days while preserving the newest snapshot of each
+type per match. Commentary is removed only after a confirmed completion is
+older than three days. Completed scorecards and match metadata are retained.
+
+## Configuration
+
+Set `DATABASE_URL` to a PostgreSQL connection URL for both the API and collector.
+The collector creates the application tables on startup. The API reports a
+`503 DATABASE_UNAVAILABLE` response if PostgreSQL cannot be reached.
+
+Optional settings:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PORT` | `8000` | HTTP port |
+| `COLLECTOR_INTERVAL` | `20` | Seconds between collection cycles |
+| `COLLECTOR_WORKERS` | `3` | Concurrent match workers, capped at 5 |
+| `UPCOMING_REFRESH_INTERVAL` | `3600` | Seconds between upcoming-match metadata refreshes |
+| `UNKNOWN_REFRESH_INTERVAL` | `60` | Seconds between unclassified-match checks |
+| `BACKFILL_MAX_MATCHES` | `50` | Maximum matches fetched by one backfill invocation, capped at 500 |
+| `BACKFILL_DELAY` | `2` | Minimum seconds between historical requests |
+| `CLEANUP_INTERVAL` | `3600` | Minimum seconds between cleanup attempts, bounded below at 3600 |
+| `CLEANUP_BATCH_SIZE` | `1000` | Rows per cleanup category per run, capped at 1000 |
+
+Use the PostgreSQL free tier and hosting free tiers available to you. Free-tier
+limits and availability vary by provider and can change.
+
+## API endpoints
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/` | GET | API information and available endpoints. |
-| `/health` | GET | Health check with uptime and version. |
-| `/live-matches` | GET | Returns a list of all matches (live, upcoming, completed). |
-| `/score?id={match_id}` | GET | Returns legacy score format (used by older bots). |
-| `/score/live?id={match_id}` | GET | Returns detailed live score in a structured format. |
+| `/` | GET | API information |
+| `/health` | GET | Process health |
+| `/collector-health` | GET | Database connectivity, collection counts, and data freshness |
+| `/live-matches` | GET | Latest centrally collected match listing |
+| `/matches/{id}/live` | GET | Latest stored live score and innings scorecards |
+| `/matches/{id}/score` | GET | Alias for the stored live score |
+| `/matches/{id}/commentary` | GET | Stored ball-by-ball commentary and latest miniscore |
+| `/score?id={id}` | GET | Legacy score response |
+| `/score/live?id={id}` | GET | Legacy structured live-score response |
 
-### Example Requests
+Successful modern endpoints retain the `success`, `code`, and `data` response
+envelope. The legacy endpoints retain their existing response formats.
 
-```bash
-curl https://your-domain.vercel.app/live-matches
-curl https://your-domain.vercel.app/score?id=139318
-curl https://your-domain.vercel.app/score/live?id=139318
-```
+## Run locally
 
-Deployment
-
-1. Vercel (Recommended)
-
-· Push this repository to GitHub.
-· Import the project on Vercel.
-· No environment variables needed – just deploy.
-
-2. Docker
+Install dependencies and set `DATABASE_URL`, then run the API and collector as
+separate processes:
 
 ```bash
-docker build -t cricket-api .
-docker run -p 8000:8000 cricket-api
+pip install -r requirements.txt
+export DATABASE_URL='postgresql://user:password@host:5432/database'
+gunicorn --bind 0.0.0.0:${PORT:-8000} wsgi:app
 ```
 
-Or using docker‑compose:
+In another process:
 
 ```bash
-docker-compose up -d
+python -m app.collector
 ```
 
-3. VPS / Bare Metal
+Historical backfill is explicit and bounded; it resumes by selecting completed
+matches whose final scorecards have not been archived:
 
-· Install Python 3.11+ and pip.
-· Clone the repository.
-· Install dependencies: pip install -r requirements.txt
-· Run with Gunicorn: gunicorn wsgi:app --bind 0.0.0.0:8000
-
-Project Structure
-
-```
-cricket-api/
-├── app/                # Application package
-│   ├── __init__.py
-│   ├── config.py       # Configuration (hardcoded)
-│   ├── main.py         # Flask app and routes
-│   ├── scraper.py      # Web scraping logic
-│   └── utils.py        # Helpers (logging, responses)
-├── wsgi.py             # Entry point for WSGI servers
-├── vercel.json         # Vercel deployment config
-├── requirements.txt    # Python dependencies
-├── Dockerfile          # Container definition
-├── docker-compose.yml  # Compose for local development
-├── .gitignore          # Standard Python gitignore
-└── README.md           # This file
+```bash
+python -m app.collector --backfill --limit 25
 ```
 
-Caching
+The requested limit is capped by `BACKFILL_MAX_MATCHES`. Backfill does not run
+when the normal collector starts, and it exits if another collector owns the
+PostgreSQL advisory lock.
 
-Responses are cached for 15 seconds (live matches) and 5 seconds (score endpoints) to reduce the load on Cricbuzz and improve response times.
+## Docker Compose
 
-Error Handling
+Set `DATABASE_URL` in the shell or in an untracked `.env` file, then run:
 
-All errors return a consistent JSON structure:
-
-```json
-{
-  "success": false,
-  "code": 404,
-  "error": "NOT_FOUND",
-  "message": "No match found with id 12345"
-}
+```bash
+docker compose up --build
 ```
 
-License
+Compose runs the API and collector as separate services against that shared
+PostgreSQL database. The database is external; no paid or self-hosted database
+service is started by Compose.
 
-MIT – feel free to use and modify.
-```
-Copyright (c) 2026
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
+`/health` retains its existing uptime/version fields and reports database
+connectivity. `/collector-health` reports the last successful cycle, collection
+counts, cycle duration, and calculated data freshness.

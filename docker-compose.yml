@@ -1,10 +1,24 @@
-version: '3.8'
-
 services:
   cricket-api:
     build: .
     ports:
-      - "8000:8000"
+      - "${PORT:-8000}:${PORT:-8000}"
     environment:
-      - PORT=8000
+      - PORT=${PORT:-8000}
+      - DATABASE_URL=${DATABASE_URL:?Set DATABASE_URL to a PostgreSQL connection URL}
+    restart: unless-stopped
+
+  cricket-collector:
+    build: .
+    command: python -m app.collector
+    environment:
+      - DATABASE_URL=${DATABASE_URL:?Set DATABASE_URL to a PostgreSQL connection URL}
+      - COLLECTOR_INTERVAL=${COLLECTOR_INTERVAL:-20}
+      - COLLECTOR_WORKERS=${COLLECTOR_WORKERS:-3}
+      - UPCOMING_REFRESH_INTERVAL=${UPCOMING_REFRESH_INTERVAL:-3600}
+      - UNKNOWN_REFRESH_INTERVAL=${UNKNOWN_REFRESH_INTERVAL:-60}
+      - BACKFILL_MAX_MATCHES=${BACKFILL_MAX_MATCHES:-50}
+      - BACKFILL_DELAY=${BACKFILL_DELAY:-2}
+      - CLEANUP_INTERVAL=${CLEANUP_INTERVAL:-3600}
+      - CLEANUP_BATCH_SIZE=${CLEANUP_BATCH_SIZE:-1000}
     restart: unless-stopped
