@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cricket-api-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-09",
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": ["*/2 * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "cricket_db",
+      "database_name": "cricket-db",
+      "database_id": "478b05e9-be2a-4584-b605-6a86d2663d2d",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

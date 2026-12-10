@@ -19,3 +19,8 @@ venv.bak/
 dist/
 build/
 *.egg-info/
+# Cloudflare Wrangler local state
+.wrangler/
+
+# Local source backups
+/cloudflare-worker/cricket-api-worker/src/*.backup
