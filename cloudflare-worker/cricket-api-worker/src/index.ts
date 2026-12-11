@@ -59,6 +59,13 @@ async function saveMatch(env: Env, match: any): Promise<void> {
 async function runCollector(env: Env): Promise<void> {
   const startedAt = new Date().toISOString();
 
+  const MAX_SCORE_MATCHES = 42;
+  const MAX_COMMENTARY_MATCHES = 5;
+  const SCORE_CONCURRENCY = 4;
+
+  const isKnownLive = (status: string): boolean =>
+    /\blive\b|\bin progress\b|\bneed \d+ runs?\b|\bstumps\b|\brain\b|\binnings break\b|\blunch\b|\btea\b|\bdinner\b|\bbad light\b/i.test(status);
+
   await env.cricket_db.prepare(`
     INSERT INTO collector_state (collector_name, last_run, updated_at)
     VALUES ('cricbuzz', ?, CURRENT_TIMESTAMP)
@@ -70,6 +77,41 @@ async function runCollector(env: Env): Promise<void> {
   try {
     const matches = await fetchLiveMatches();
 
+    const existingResult = await env.cricket_db.prepare(`
+      SELECT match_id, status, state, updated_at FROM matches
+    `).all<{
+      match_id: string;
+      status: string | null;
+      state: string | null;
+      updated_at: string | null;
+    }>();
+
+    const existingById = new Map(
+      existingResult.results.map((row) => [String(row.match_id), row])
+    );
+
+    const orderedMatches = [...matches].sort((a, b) => {
+      const oldA = existingById.get(String(a.id));
+      const oldB = existingById.get(String(b.id));
+
+      const liveA = isKnownLive([
+        a.status, a.state, oldA?.status, oldA?.state,
+      ].filter(Boolean).join(" "));
+
+      const liveB = isKnownLive([
+        b.status, b.state, oldB?.status, oldB?.state,
+      ].filter(Boolean).join(" "));
+
+      if (liveA !== liveB) return liveA ? -1 : 1;
+
+      const timeA = Date.parse(oldA?.updated_at || "") || 0;
+      const timeB = Date.parse(oldB?.updated_at || "") || 0;
+
+      return timeA - timeB;
+    });
+
+    const selectedMatches = orderedMatches.slice(0, MAX_SCORE_MATCHES);
+
     let collected = 0;
     let failed = 0;
     let liveDetected = 0;
@@ -77,21 +119,67 @@ async function runCollector(env: Env): Promise<void> {
     let commentaryEmpty = 0;
     let commentaryFailed = 0;
 
+    const liveMatchIds: string[] = [];
+
+    // Save newly discovered matches without overwriting existing records.
     for (const listedMatch of matches) {
       const matchId = String(listedMatch.id);
 
-      try {
-        let matchRecord: any = listedMatch;
+      if (!existingById.has(matchId)) {
+        try {
+          await saveMatch(env, listedMatch);
+        } catch (error) {
+          console.error(`Initial match save failed for ${matchId}:`, error);
+        }
+      }
+    }
 
-        await saveMatch(env, matchRecord);
+    // Process scorecards with limited concurrency.
+    let nextIndex = 0;
+
+    const scoreWorker = async (): Promise<void> => {
+      while (true) {
+        const index = nextIndex++;
+
+        if (index >= selectedMatches.length) return;
+
+        const listedMatch = selectedMatches[index];
+        const matchId = String(listedMatch.id);
+        const previous = existingById.get(matchId);
 
         try {
+          await saveMatch(env, {
+            ...listedMatch,
+            status: previous?.status || listedMatch.status,
+            state: previous?.state || listedMatch.state,
+          });
+
           const liveData = await fetchMatchLive(matchId);
 
-          matchRecord = {
+          const freshStatus = String(liveData.status || "").trim();
+          const freshState = String(liveData.state || "").trim();
+
+          const statusUnavailable =
+            !freshStatus ||
+            /^(unknown|match status unavailable)$/i.test(freshStatus);
+
+          const resolvedStatus = statusUnavailable
+            ? (listedMatch.status || previous?.status || "Unknown")
+            : freshStatus;
+
+          const resolvedState =
+            freshState ||
+            listedMatch.state ||
+            previous?.state ||
+            null;
+
+          const matchRecord = {
             ...listedMatch,
             ...liveData,
             id: matchId,
+            title: liveData.title || listedMatch.title,
+            status: resolvedStatus,
+            state: resolvedState,
           };
 
           await saveMatch(env, matchRecord);
@@ -99,57 +187,7 @@ async function runCollector(env: Env): Promise<void> {
           await env.cricket_db.prepare(`
             INSERT INTO match_snapshots (match_id, payload_json)
             VALUES (?, ?)
-          `).bind(
-            matchId,
-            JSON.stringify(liveData),
-          ).run();
-
-          const statusText = [
-            liveData.status,
-            liveData.state,
-            listedMatch.status,
-          ].filter(Boolean).join(" ").toLowerCase();
-
-          if (/\blive\b|\bin progress\b|\bneed \d+ runs?\b/.test(statusText)) {
-            liveDetected++;
-            try {
-              const commentaryData = await fetchMatchCommentary(matchId);
-              const entries = Array.isArray(commentaryData.commentary)
-                ? commentaryData.commentary.length
-                : 0;
-
-              if (entries === 0) {
-                commentaryEmpty++;
-                console.log(`Commentary empty for ${matchId}; status: ${statusText}`);
-              } else {
-                await env.cricket_db.prepare(`
-                INSERT INTO commentary (match_id, payload_json)
-                VALUES (?, ?)
-              `).bind(
-                matchId,
-                JSON.stringify({
-                  match_id: matchId,
-                  ...commentaryData,
-                }),
-              ).run();
-
-              await env.cricket_db.prepare(`
-                DELETE FROM commentary
-                WHERE match_id = ?
-                AND id NOT IN (
-                  SELECT id FROM commentary
-                  WHERE match_id = ?
-                  ORDER BY id DESC LIMIT 3
-                )
-              `).bind(matchId, matchId).run();
-                commentarySaved++;
-                console.log(`Commentary saved for ${matchId}: ${entries} entries`);
-              }
-            } catch (error) {
-              commentaryFailed++;
-              console.error(`Commentary collection failed for ${matchId}:`, error);
-            }
-          }
+          `).bind(matchId, JSON.stringify(liveData)).run();
 
           await env.cricket_db.prepare(`
             DELETE FROM match_snapshots
@@ -162,13 +200,67 @@ async function runCollector(env: Env): Promise<void> {
           `).bind(matchId, matchId).run();
 
           collected++;
+
+          if (isKnownLive(`${resolvedStatus} ${resolvedState || ""}`)) {
+            liveDetected++;
+            liveMatchIds.push(matchId);
+          }
         } catch (error) {
           console.error(`Score collection failed for ${matchId}:`, error);
           failed++;
         }
+      }
+    };
+
+    const workerCount = Math.min(
+      SCORE_CONCURRENCY,
+      selectedMatches.length
+    );
+
+    await Promise.all(
+      Array.from({ length: workerCount }, () => scoreWorker())
+    );
+
+    // Fetch commentary separately, only for a limited number of live matches.
+    for (const matchId of liveMatchIds.slice(0, MAX_COMMENTARY_MATCHES)) {
+      try {
+        const commentaryData = await fetchMatchCommentary(matchId);
+
+        const entries = Array.isArray(commentaryData.commentary)
+          ? commentaryData.commentary.length
+          : 0;
+
+        if (entries === 0) {
+          commentaryEmpty++;
+          console.log(`Commentary empty for ${matchId}`);
+          continue;
+        }
+
+        await env.cricket_db.prepare(`
+          INSERT INTO commentary (match_id, payload_json)
+          VALUES (?, ?)
+        `).bind(
+          matchId,
+          JSON.stringify({
+            match_id: matchId,
+            ...commentaryData,
+          })
+        ).run();
+
+        await env.cricket_db.prepare(`
+          DELETE FROM commentary
+          WHERE match_id = ?
+          AND id NOT IN (
+            SELECT id FROM commentary
+            WHERE match_id = ?
+            ORDER BY id DESC LIMIT 3
+          )
+        `).bind(matchId, matchId).run();
+
+        commentarySaved++;
       } catch (error) {
-        console.error(`Match collection failed for ${matchId}:`, error);
-        failed++;
+        commentaryFailed++;
+        console.error(`Commentary collection failed for ${matchId}:`, error);
       }
     }
 
@@ -185,7 +277,11 @@ async function runCollector(env: Env): Promise<void> {
     `).bind(startedAt, new Date().toISOString()).run();
 
     console.log(
-      `Collector finished: ${matches.length} matches found, ${collected} scores saved, ${failed} score failures, ${liveDetected} live detected, ${commentarySaved} commentary saved, ${commentaryEmpty} empty, ${commentaryFailed} commentary failures`
+      `Collector finished: ${matches.length} matches found, ` +
+      `${selectedMatches.length} selected, ${collected} scores saved, ` +
+      `${failed} score failures, ${liveDetected} live detected, ` +
+      `${commentarySaved} commentary saved, ${commentaryEmpty} empty, ` +
+      `${commentaryFailed} commentary failures`
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";

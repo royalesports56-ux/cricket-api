@@ -18,8 +18,6 @@ const CRICBUZZ = "https://www.cricbuzz.com";
 function cleanTeamName(name: string): string {
   return name
     .replace(/\s+/g, " ")
-    .replace(/([A-Za-z]+)\1/g, "$1")
-    .replace(/\s+Women$/i, "")
     .trim();
 }
 
@@ -31,8 +29,8 @@ function cleanTitle(value: string): string {
     .trim();
 }
 
-function extractTeams(title: string): string[] {
-  const vs = title.match(/([A-Za-z][A-Za-z\s&.-]+?)\s+vs\.?\s+([A-Za-z][A-Za-z\s&.-]+)/i);
+export function extractTeams(title: string): string[] {
+  const vs = title.match(/([A-Za-z][A-Za-z0-9'&.\s-]*?)\s+vs\.?\s+([A-Za-z][A-Za-z0-9'&.\s-]*?)(?=,\s|$)/i);
 
   if (vs) {
     return [
@@ -68,14 +66,14 @@ function extractTeams(title: string): string[] {
   return found;
 }
 
-function classifyStatus(title: string): string {
+export function classifyStatus(title: string): string {
   const value = title.toLowerCase();
 
-  if (/\b(won|complete|completed|stumps|drawn|abandoned|no result|rain)\b/.test(value)) {
+  if (/\b(won|complete|completed|drawn|abandoned|no result|cancelled|canceled)\b/.test(value)) {
     return "Completed";
   }
 
-  if (/\blive\b|\bin progress\b|\bneed \d+ runs?\b/.test(value)) {
+  if (/\blive\b|\bin progress\b|\bneed \d+ runs?\b|\bstumps\b|\brain\b|\binnings break\b|\blunch\b|\btea\b|\bdinner\b|\bbad light\b/.test(value)) {
     return "Live";
   }
 
@@ -115,12 +113,21 @@ export async function fetchLiveMatches(): Promise<CollectedMatch[]> {
       .replace(/&lt;/gi, "<")
       .replace(/&gt;/gi, ">");
 
-    const title = cleanTitle(
-      (titleAttribute || anchorText)
-        .replace(/&amp;/gi, "&")
-        .replace(/&quot;/gi, '"')
-        .trim()
-    );
+    const titleCandidates = [titleAttribute, anchorText]
+      .filter((value): value is string => typeof value === "string" && Boolean(value.trim()))
+      .map((value) =>
+        cleanTitle(
+          value
+            .replace(/&amp;/gi, "&")
+            .replace(/&quot;/gi, '"')
+            .trim()
+        )
+      );
+
+    const title =
+      titleCandidates.find((candidate) => extractTeams(candidate).length === 2) ||
+      titleCandidates[0] ||
+      "";
 
     if (!id || !title) continue;
 
